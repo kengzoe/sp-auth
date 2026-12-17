@@ -278,6 +278,62 @@ async def on_startup(app):
 async def on_cleanup(app):
     await app["http"].close()
 
+async def sb_members_find(http, code):
+    url = SUPABASE_URL + "/rest/v1/sp_members?order_code=eq." + code + "&paid=eq.true&select=*"
+    async with http.get(url, headers=sb_headers()) as r:
+        if r.status >= 300:
+            return []
+        return await r.json()
+
+async def h_trade_unlock(request):
+    row = await get_row(request)
+    try:
+        body = await request.json()
+    except Exception:
+        return jresp({"error": "bad_request"}, 400)
+    code = (body.get("code") or "").strip().upper()
+    if not code:
+        return jresp({"error": "missing_code"}, 400)
+    hits = await sb_members_find(request.app["http"], code)
+    if not hits:
+        return jresp({"error": "not_approved", "detail": "Order not approved yet. The founder approves orders after payment clears."}, 403)
+    await sb_patch(request.app["http"], row["token_hash"], {"order_code": code})
+    return jresp({"ok": True, "tier": hits[0].get("tier", "")})
+
+async def _entitled(row):
+    return bool(row.get("order_code"))
+
+async def h_trade_status(request):
+    row = await get_row(request)
+    if not await _entitled(row):
+        return jresp({"error": "not_entitled"}, 403)
+    url = _env("BOT_URL", "https://vol75-trend-bot.onrender.com").rstrip("/") + "/state"
+    async with request.app["http"].get(url) as r:
+        if r.status != 200:
+            return jresp({"error": "engine_unreachable", "status": r.status}, 502)
+        data = await r.json()
+    data["entitled"] = True
+    data["order_code"] = row.get("order_code")
+    return jresp(data)
+
+async def h_trade_control(request):
+    row = await get_row(request)
+    if not await _entitled(row):
+        return jresp({"error": "not_entitled"}, 403)
+    try:
+        body = await request.json()
+    except Exception:
+        return jresp({"error": "bad_request"}, 400)
+    action = (body.get("action") or "").lower()
+    if action not in ("stop", "start", "restart"):
+        return jresp({"error": "unknown_action"}, 400)
+    url = _env("BOT_URL", "https://vol75-trend-bot.onrender.com").rstrip("/") + "/control"
+    async with request.app["http"].post(url, json={"action": action},
+                                        headers={"X-SP-CONTROL": _env("CONTROL_SECRET", "")}) as r:
+        if r.status != 200:
+            return jresp({"error": "control_rejected", "status": r.status}, 502)
+        return jresp(await r.json())
+
 def make_app():
     app = web.Application(middlewares=[cors])
     app.on_startup.append(on_startup)
