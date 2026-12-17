@@ -343,6 +343,9 @@ def make_app():
     app.router.add_get("/api/me", h_me)
     app.router.add_get("/api/accounts", h_accounts)
     app.router.add_post("/api/demo", h_demo)
+    app.router.add_post("/api/trade/unlock", h_trade_unlock)
+    app.router.add_get("/api/trade/status", h_trade_status)
+    app.router.add_post("/api/trade/control", h_trade_control)
     app.router.add_post("/auth/logout", h_logout)
     app.router.add_route("OPTIONS", "/{tail:.*}", h_health)
     return app
