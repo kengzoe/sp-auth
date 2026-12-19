@@ -229,26 +229,32 @@ async def accounts_handler(request):
         # ── provision website identity → engine plumbing ──
         sp_uid = (request.headers.get("X-SP-User-Id") or "").strip()
         if sp_uid and accounts:
-            primary = accounts[0]
-            loginid = primary.get("account_id", "")
-            if loginid:
+            existing = await sb_request(session, "GET",
+                f"sp_deriv_links?user_id=eq.{sp_uid}&select=deriv_loginid,is_primary")
+            cur_prim = next((x["deriv_loginid"] for x in existing if x.get("is_primary")), None)
+            ordered = sorted(accounts, key=lambda a: 0 if a.get("account_type") == "real" else 1)
+            prim_id = cur_prim or (ordered[0].get("account_id") if ordered else "")
+            for acc in accounts:
+                loginid = acc.get("account_id", "")
+                if not loginid:
+                    continue
                 await sb_upsert(session, "sp_members", {
                     "user_id": loginid,
                     "deriv_token": row["token_enc"],
-                    "account_type": primary.get("account_type", "demo"),
-                    "balance": float(primary.get("balance") or 0),
-                    "currency": primary.get("currency", "USD"),
+                    "account_type": acc.get("account_type", "demo"),
+                    "balance": float(acc.get("balance") or 0),
+                    "currency": acc.get("currency", "USD"),
                     "sp_user_id": sp_uid,
                     "is_active": False
                 }, "user_id")
                 await sb_upsert(session, "sp_deriv_links", {
                     "user_id": sp_uid,
                     "deriv_loginid": loginid,
-                    "is_primary": True
+                    "is_primary": loginid == prim_id
                 }, "user_id,deriv_loginid")
-                await sb_request(session, "PATCH",
-                                 f"sp_sessions?token_hash=eq.{row['token_hash']}",
-                                 data={"sp_user_id": sp_uid})
+            await sb_request(session, "PATCH",
+                             f"sp_sessions?token_hash=eq.{row['token_hash']}",
+                             data={"sp_user_id": sp_uid})
         return web.json_response({"accounts": accounts,
                                   "fetched_at": iso(now()), "cached": False})
 
