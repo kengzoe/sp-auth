@@ -342,6 +342,46 @@ async def h_trade_control(request):
             return jresp({"error": "control_rejected", "status": r.status}, 502)
         return jresp(await r.json())
 
+async def trade_history_handler(request):
+    """Fetches the authenticated member's trade history from Supabase."""
+    auth = request.headers.get("Authorization", "")
+    if not auth.startswith("Bearer "):
+        return web.json_response({"error": "no_session"}, status=401)
+    
+    token_hash = sha(auth[7:].strip())
+    
+    async with aiohttp.ClientSession() as session:
+        # 1. Validate session & check entitlement
+        rows = await sb_request(session, "GET", f"sp_sessions?token_hash=eq.{token_hash}&select=*")
+        if not rows:
+            return web.json_response({"error": "no_session"}, status=401)
+        
+        row = rows[0]
+        if parse_iso(row["expires_at"]) <= now():
+            return web.json_response({"error": "expired"}, status=401)
+            
+        if not row.get("order_code"):
+            return web.json_response({"error": "not_entitled"}, status=403)
+            
+        user_id = row.get("accounts", [{}])[0].get("account_id", "")
+        if not user_id:
+            return web.json_response({"error": "no_account"}, status=403)
+
+        # 2. Build Supabase query based on requested time range
+        rng = request.query.get("range", "all")
+        days_map = {"1d": 1, "7d": 7, "30d": 30, "90d": 90, "all": None}
+        days = days_map.get(rng)
+        
+        query = f"member_trades?member_id=eq.{user_id}&order=opened_at.desc&limit=2000&select=*"
+        if days is not None:
+            from datetime import datetime, timezone, timedelta
+            since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+            query += f"&opened_at=gte.{since}"
+            
+        # 3. Fetch and return trades (Note: Prefer=representation forces JSON return)
+        trades = await sb_request(session, "GET", query, headers_extra={"Prefer": "return=representation"})
+        return web.json_response(trades or [])
+
 def make_app():
     app = web.Application(middlewares=[cors])
     app.on_startup.append(on_startup)
