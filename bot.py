@@ -122,11 +122,19 @@ def norm_accounts(payload):
         })
     return out
 
-async def deriv_get_accounts(http, token):
-    url = API_BASE + "/trading/v1/options/accounts"
-    async with http.get(url, headers={"Authorization": "Bearer " + token}) as r:
-        body = await r.json(content_type=None)
-        return r.status, body
+async def get_deriv_accounts(session, token):
+    url = "https://api.derivws.com/trading/v1/options/accounts"
+    async with session.get(url, headers={"Authorization": f"Bearer {token}"}) as r:
+        if r.status != 200:
+            return []
+        data = await r.json()
+        return [{"account_id": a.get("account_id", ""),
+                 "balance": a.get("balance", 0),
+                 "currency": a.get("currency", "USD"),
+                 "account_type": a.get("account_type", "demo"),
+                 "group": a.get("group", ""),
+                 "status": a.get("status", "active")}
+                for a in (data.get("data") or [])]
 
 async def get_row(request):
     auth = request.headers.get("Authorization", "")
