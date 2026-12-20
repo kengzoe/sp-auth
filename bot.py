@@ -238,28 +238,27 @@ async def accounts_handler(request):
                 loginid = acc.get("account_id", "")
                 if not loginid:
                     continue
-# Check if member already exists to preserve is_active state
-        existing_member = await sb_request(session, "GET", 
-            f"sp_members?user_id=eq.{loginid}&select=is_active")
-        current_active = existing_member[0]["is_active"] if existing_member else False
-        
-        await sb_upsert(session, "sp_members", {
-            "user_id": loginid,
-            "deriv_token": row["token_enc"],
-            "account_type": acc.get("account_type", "demo"),
-            "balance": float(acc.get("balance") or 0),
-            "currency": acc.get("currency", "USD"),
-            "sp_user_id": sp_uid,
-            "is_active": current_active
-        }, "user_id")
+                # Preserve is_active state instead of always resetting to False
+                existing_member = await sb_request(session, "GET",
+                    f"sp_members?user_id=eq.{loginid}&select=is_active")
+                current_active = existing_member[0]["is_active"] if existing_member else False
+                await sb_upsert(session, "sp_members", {
+                    "user_id": loginid,
+                    "deriv_token": row["token_enc"],
+                    "account_type": acc.get("account_type", "demo"),
+                    "balance": float(acc.get("balance") or 0),
+                    "currency": acc.get("currency", "USD"),
+                    "sp_user_id": sp_uid,
+                    "is_active": current_active
+                }, "user_id")
                 await sb_upsert(session, "sp_deriv_links", {
                     "user_id": sp_uid,
                     "deriv_loginid": loginid,
                     "is_primary": loginid == prim_id
                 }, "user_id,deriv_loginid")
             await sb_request(session, "PATCH",
-                             f"sp_sessions?token_hash=eq.{row['token_hash']}",
-                             data={"sp_user_id": sp_uid})
+                f"sp_sessions?token_hash=eq.{row['token_hash']}",
+                data={"sp_user_id": sp_uid})
         return web.json_response({"accounts": accounts,
                                   "fetched_at": iso(now()), "cached": False})
 
