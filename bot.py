@@ -238,7 +238,7 @@ async def accounts_handler(request):
                 loginid = acc.get("account_id", "")
                 if not loginid:
                     continue
-                # Check if member already exists to preserve is_active state
+# Check if member already exists to preserve is_active state
         existing_member = await sb_request(session, "GET", 
             f"sp_members?user_id=eq.{loginid}&select=is_active")
         current_active = existing_member[0]["is_active"] if existing_member else False
@@ -250,7 +250,7 @@ async def accounts_handler(request):
             "balance": float(acc.get("balance") or 0),
             "currency": acc.get("currency", "USD"),
             "sp_user_id": sp_uid,
-            "is_active": current_active  # Preserve existing state
+            "is_active": current_active
         }, "user_id")
                 await sb_upsert(session, "sp_deriv_links", {
                     "user_id": sp_uid,
