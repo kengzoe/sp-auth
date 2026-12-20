@@ -229,6 +229,11 @@ async def accounts_handler(request):
         # ── provision website identity → engine plumbing ──
         sp_uid = (request.headers.get("X-SP-User-Id") or "").strip()
         if sp_uid and accounts:
+            member_tier = "guest"
+            prof = await sb_request(session, "GET",
+                f"sp_profiles?id=eq.{sp_uid}&select=tier&limit=1")
+            if prof:
+                member_tier = prof[0].get("tier") or "guest"
             existing = await sb_request(session, "GET",
                 f"sp_deriv_links?user_id=eq.{sp_uid}&select=deriv_loginid,is_primary")
             cur_prim = next((x["deriv_loginid"] for x in existing if x.get("is_primary")), None)
@@ -238,10 +243,12 @@ async def accounts_handler(request):
                 loginid = acc.get("account_id", "")
                 if not loginid:
                     continue
-                # Preserve is_active state instead of always resetting to False
-                existing_member = await sb_request(session, "GET",
-                    f"sp_members?user_id=eq.{loginid}&select=is_active")
-                current_active = existing_member[0]["is_active"] if existing_member else False
+                current_active = False
+                if member_tier != "guest":
+                    existing_member = await sb_request(session, "GET",
+                        f"sp_members?user_id=eq.{loginid}&select=is_active")
+                    if existing_member:
+                        current_active = bool(existing_member[0].get("is_active"))
                 await sb_upsert(session, "sp_members", {
                     "user_id": loginid,
                     "deriv_token": row["token_enc"],
