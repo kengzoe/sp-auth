@@ -246,7 +246,6 @@ async def accounts_handler(request):
                     "user_id": loginid,
                     "deriv_token": row["token_enc"],
                     "account_type": acc.get("account_type", "demo"),
-                    "balance": float(acc.get("balance") or 0),
                     "currency": acc.get("currency", "USD"),
                     "sp_user_id": sp_uid,
                     "is_active": current_active
