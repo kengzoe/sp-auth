@@ -219,18 +219,21 @@ async def load_session(store, request):
     if not auth.startswith("Bearer "):
         return None
     th = sha(auth[7:].strip())
-    cached = cache_get(_sess_cache, th, SESS_TTL)
-    if cached:
-        return cached
-    row = await store.one(f"sp_sessions?token_hash=eq.{th}&select=*&limit=1")
-    if not row:
+    presenter = (request.headers.get("X-SP-User-Id") or "").strip()
+    row = cache_get(_sess_cache, th, SESS_TTL)
+    if row is None:
+        row = await store.one(f"sp_sessions?token_hash=eq.{th}&select=*&limit=1")
+        if not row:
+            return None
+        if parse_iso(row["expires_at"]) <= now():
+            await store._req("DELETE", f"sp_sessions?token_hash=eq.{th}")
+            return None
+        cache_put(_sess_cache, th, row)
+    owner = str(row.get("sp_user_id") or "").strip()
+    if presenter and owner and presenter != owner:
+        log("WARN", "session owner mismatch", presenter=presenter, owner=owner)
         return None
-    if parse_iso(row["expires_at"]) <= now():
-        await store._req("DELETE", f"sp_sessions?token_hash=eq.{th}")
-        return None
-    cache_put(_sess_cache, th, row)
     return row
-
 
 async def tier_cached(store, uid):
     if not uid:
@@ -292,6 +295,12 @@ async def provision(store, uid, token_enc, accounts):
         lid = a["account_id"]
         if not lid:
             continue
+        link = await store.one(
+                f"sp_deriv_links?deriv_loginid=eq.{loginid}&select=user_id")
+            if link and link.get("user_id") and link["user_id"] != sp_uid:
+                log("WARN", "provision skip: owned elsewhere",
+                    loginid=loginid, owner=link["user_id"])
+                continue
         prev = await store.member(lid)
         active = bool((prev or {}).get("is_active")) and tier != "guest"
         await store.upsert_member({
@@ -386,6 +395,19 @@ async def exchange_handler(request):
                                           **affiliate_payload()))
 
         uid = (request.headers.get("X-SP-User-Id") or "").strip()
+        lids = [a["account_id"] for a in accounts if a.get("account_id")]
+        if uid and lids:
+            inlist = ",".join('"' + x + '"' for x in lids)
+            existing = await store.rows(
+                f"sp_deriv_links?deriv_loginid=in.({inlist})&select=user_id")
+            others = {x.get("user_id") for x in existing
+                      if x.get("user_id") and x["user_id"] != uid}
+            if others:
+                log("WARN", "link refused: accounts owned elsewhere", uid=uid)
+                return web.json_response(
+                    {"linked": False, "reason": "accounts_linked_elsewhere",
+                     "detail": "These Deriv accounts belong to another SyntheticPulse user. Sign in as that user, or use a private window."},
+                    status=409)
         session_token = secrets.token_urlsafe(32)
         expires_at = now() + timedelta(seconds=max(300, expires_in))
         token_enc = fernet.encrypt(token.encode()).decode()
