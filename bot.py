@@ -137,6 +137,23 @@ async def identity_for(session, row):
             tier = prof[0].get("tier", "guest")
     return loginid, sp_uid, tier
 
+async def auth_user_from_supabase(session, request):
+    auth = request.headers.get("Authorization", "")
+    if not auth.startswith("Bearer "):
+        return None
+    token = auth[7:].strip()
+    if token.count(".") < 2:  # Deriv session tokens are opaque, Supabase JWTs have 2 dots
+        return None
+    headers = {"Authorization": f"Bearer {token}"}
+    headers["apikey"] = SUPABASE_ANON_KEY or SUPABASE_KEY
+    async with session.get(f"{SUPABASE_URL}/auth/v1/user", headers=headers) as r:
+        if r.status != 200:
+            return None
+        try:
+            return await r.json()
+        except Exception:
+            return None
+
 # ── CORS ──────────────────────────────────────────────────────────────
 @web.middleware
 async def cors_middleware(request, handler):
@@ -388,6 +405,103 @@ async def trade_history_handler(request):
         rows = await sb_request(session, "GET", query)
         return web.json_response(rows or [])
 
+async def profile_handler(request):
+    async with aiohttp.ClientSession() as session:
+        user = await auth_user_from_supabase(session, request)
+        if not user:
+            return web.json_response({"error": "no_session"}, status=401)
+        uid = user.get("id")
+        email = user.get("email") or ""
+        prof = await sb_request(session, "GET",
+            f"sp_profiles?id=eq.{uid}&select=id,display_name,tier&limit=1")
+        p = prof[0] if prof else {}
+        tier = p.get("tier") or "guest"
+        display_name = p.get("display_name") or email
+        links = await sb_request(session, "GET",
+            f"sp_deriv_links?user_id=eq.{uid}&select=deriv_loginid,is_primary")
+        return web.json_response({
+            "id": uid, "email": email,
+            "display_name": display_name,
+            "tier": tier,
+            "links": links or []
+        })
+
+async def private_handler(request):
+    async with aiohttp.ClientSession() as session:
+        row = await load_session(session, request)
+        if not row:
+            return web.json_response({"error": "no_session"}, status=401)
+        loginid, sp_uid, tier = await identity_for(session, row)
+        if not loginid:
+            return web.json_response({"member": None, "trades": [], "tier": tier})
+        members = await sb_request(session, "GET",
+            f"sp_members?user_id=eq.{loginid}&select=*&limit=1")
+        member = members[0] if members else None
+        trades = await sb_request(session, "GET",
+            f"member_trades?member_id=eq.{loginid}&order=opened_at.desc&limit=2000&select=*")
+        return web.json_response({
+            "member": member,
+            "trades": trades or [],
+            "tier": tier,
+            "loginid": loginid
+        })
+
+async def trade_risk_handler(request):
+    async with aiohttp.ClientSession() as session:
+        row = await load_session(session, request)
+        if not row:
+            return web.json_response({"error": "no_session"}, status=401)
+        loginid, sp_uid, tier = await identity_for(session, row)
+        if tier == "guest":
+            return web.json_response({"error": "not_entitled"}, status=403)
+        if not loginid:
+            return web.json_response({"error": "no_account"}, status=400)
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"error": "bad_request"}, status=400)
+        rp = min(10.0, max(0.1, float(body.get("risk_pct", 1))))
+        rm = min(5, max(1, int(body.get("max_positions", 1))))
+        rd = min(25.0, max(1.0, float(body.get("daily_loss_limit", 5))))
+        await sb_request(session, "PATCH", f"sp_members?user_id=eq.{loginid}",
+                         data={"risk_pct": rp, "max_positions": rm, "daily_loss_limit": rd})
+        return web.json_response({"ok": True, "risk_pct": rp,
+                                  "max_positions": rm, "daily_loss_limit": rd})
+
+async def switch_account_handler(request):
+    async with aiohttp.ClientSession() as session:
+        row = await load_session(session, request)
+        if not row:
+            return web.json_response({"error": "no_session"}, status=401)
+        loginid, sp_uid, tier = await identity_for(session, row)
+        if tier == "guest":
+            return web.json_response({"error": "not_entitled"}, status=403)
+        if not sp_uid:
+            return web.json_response({"error": "not_linked"}, status=400)
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"error": "bad_request"}, status=400)
+        target = (body.get("loginid") or "").strip()
+        if not target:
+            return web.json_response({"error": "missing_loginid"}, status=400)
+        owned = await sb_request(session, "GET",
+            f"sp_deriv_links?user_id=eq.{sp_uid}&deriv_loginid=eq.{target}&select=deriv_loginid&limit=1")
+        if not owned:
+            return web.json_response({"error": "not_linked"}, status=403)
+        await sb_request(session, "PATCH",
+            f"sp_deriv_links?user_id=eq.{sp_uid}&is_primary=eq.true",
+            data={"is_primary": False})
+        await sb_request(session, "PATCH",
+            f"sp_deriv_links?user_id=eq.{sp_uid}&deriv_loginid=eq.{target}",
+            data={"is_primary": True})
+        if loginid and loginid != target:
+            await sb_request(session, "PATCH", f"sp_members?user_id=eq.{loginid}",
+                             data={"is_active": False})
+        await sb_request(session, "PATCH", f"sp_members?user_id=eq.{target}",
+                         data={"is_active": False})
+        return web.json_response({"ok": True, "primary": target, "running": False})
+
 async def demo_handler(request):
     return web.json_response({
         "error": "legacy_endpoint_retired",
@@ -403,6 +517,10 @@ def make_app():
     app.router.add_post("/auth/logout", logout_handler)
     app.router.add_get("/api/me", me_handler)
     app.router.add_get("/api/accounts", accounts_handler)
+    app.router.add_get("/api/profile", profile_handler)
+    app.router.add_get("/api/private", private_handler)
+    app.router.add_post("/api/trade/risk", trade_risk_handler)
+    app.router.add_post("/api/trade/switch", switch_account_handler)
     app.router.add_post("/api/demo", demo_handler)
     app.router.add_post("/api/trade/unlock", trade_unlock_handler)
     app.router.add_get("/api/trade/status", trade_status_handler)
