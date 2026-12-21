@@ -113,6 +113,17 @@ class Store:
     async def profile(self, uid):
         return await self.one(f"sp_profiles?id=eq.{uid}&select=id,tier,display_name&limit=1")
 
+    async def auth_email(self, uid):
+        try:
+            async with self.s.get(f"{SUPABASE_URL}/auth/v1/users/{uid}",
+                                  headers=self._h(), timeout=HTTP) as r:
+                if r.status != 200:
+                    return ""
+                d = await r.json()
+                return (d.get("email") or "").lower()
+        except Exception:
+            return ""
+
     async def tier_of(self, uid):
         p = await self.profile(uid) if uid else None
         return (p or {}).get("tier") or "guest"
@@ -403,11 +414,23 @@ async def exchange_handler(request):
             others = {x.get("user_id") for x in existing
                       if x.get("user_id") and x["user_id"] != uid}
             if others:
-                log("WARN", "link refused: accounts owned elsewhere", uid=uid)
-                return web.json_response(
-                    {"linked": False, "reason": "accounts_linked_elsewhere",
-                     "detail": "These Deriv accounts belong to another SyntheticPulse user. Sign in as that user, or use a private window."},
-                    status=409)
+                my_email = await store.auth_email(uid)
+                same_human = bool(my_email) and all(
+                    (await store.auth_email(o)) == my_email for o in others)
+                if not same_human:
+                    log("WARN", "link refused: accounts owned elsewhere", uid=uid)
+                    return web.json_response(
+                        {"linked": False, "reason": "accounts_linked_elsewhere",
+                         "detail": "These Deriv accounts belong to another SyntheticPulse user. Sign in as that user, or use a private window."},
+                        status=409)
+                for o in others:
+                    await store._req("PATCH", f"sp_deriv_links?user_id=eq.{o}", {"user_id": uid})
+                    await store._req("PATCH", f"sp_members?sp_user_id=eq.{o}", {"sp_user_id": uid})
+                    await store._req("PATCH", f"sp_sessions?sp_user_id=eq.{o}", {"sp_user_id": uid})
+                cache_drop(uid=uid)
+                for o in others:
+                    cache_drop(uid=o)
+                log("INFO", "identity merged on re-link", uid=uid, merged_from=sorted(others))
         session_token = secrets.token_urlsafe(32)
         expires_at = now() + timedelta(seconds=max(300, expires_in))
         token_enc = fernet.encrypt(token.encode()).decode()
