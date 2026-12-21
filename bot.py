@@ -18,6 +18,7 @@ from cryptography.fernet import Fernet
 # ── CONFIG ────────────────────────────────────────────────────────────
 SUPABASE_URL   = os.environ.get("SUPABASE_URL", "").rstrip("/")
 SUPABASE_KEY   = os.environ.get("SUPABASE_SERVICE_KEY", "")
+SUPABASE_ANON_KEY = os.environ.get("SUPABASE_ANON_KEY", "sb_publishable_VKt7eR9nC5jOT5GH4oDqjg_0ZYyKxm1")
 VAULT_KEY      = os.environ.get("VAULT_KEY", "")
 DERIV_CLIENT_ID = os.environ.get("DERIV_CLIENT_ID", "35g3igfmFoFYpwLXcjbGN")
 ALLOWED_ORIGIN = os.environ.get("ALLOWED_ORIGIN", "https://syntheticpulse-web.vercel.app")
@@ -137,17 +138,58 @@ async def identity_for(session, row):
             tier = prof[0].get("tier", "guest")
     return loginid, sp_uid, tier
 
+async def provision_accounts(session, sp_uid, token_enc, accounts):
+    if not sp_uid or not accounts:
+        return
+    member_tier = "guest"
+    prof = await sb_request(session, "GET",
+        f"sp_profiles?id=eq.{sp_uid}&select=tier&limit=1")
+    if prof:
+        member_tier = prof[0].get("tier") or "guest"
+
+    existing = await sb_request(session, "GET",
+        f"sp_deriv_links?user_id=eq.{sp_uid}&select=deriv_loginid,is_primary")
+    cur_prim = next((x["deriv_loginid"] for x in existing if x.get("is_primary")), None)
+    ordered = sorted(accounts, key=lambda a: 0 if a.get("account_type") == "real" else 1)
+    prim_id = cur_prim or (ordered[0].get("account_id") if ordered else "")
+
+    for acc in accounts:
+        loginid = acc.get("account_id", "")
+        if not loginid:
+            continue
+        current_active = False
+        if member_tier != "guest":
+            existing_member = await sb_request(session, "GET",
+                f"sp_members?user_id=eq.{loginid}&select=is_active")
+            if existing_member:
+                current_active = bool(existing_member[0].get("is_active"))
+        await sb_upsert(session, "sp_members", {
+            "user_id": loginid,
+            "deriv_token": token_enc,
+            "account_type": acc.get("account_type", "demo"),
+            "currency": acc.get("currency", "USD"),
+            "sp_user_id": sp_uid,
+            "is_active": current_active
+        }, "user_id")
+        await sb_upsert(session, "sp_deriv_links", {
+            "user_id": sp_uid,
+            "deriv_loginid": loginid,
+            "is_primary": loginid == prim_id
+        }, "user_id,deriv_loginid")
+
 async def auth_user_from_supabase(session, request):
     auth = request.headers.get("Authorization", "")
     if not auth.startswith("Bearer "):
         return None
     token = auth[7:].strip()
-    if token.count(".") < 2:  # Deriv session tokens are opaque, Supabase JWTs have 2 dots
+    if token.count(".") < 2:
         return None
-    headers = {"Authorization": f"Bearer {token}"}
-    headers["apikey"] = SUPABASE_ANON_KEY or SUPABASE_KEY
+    headers = {"Authorization": f"Bearer {token}",
+               "apikey": SUPABASE_ANON_KEY or SUPABASE_KEY}
     async with session.get(f"{SUPABASE_URL}/auth/v1/user", headers=headers) as r:
         if r.status != 200:
+            body = await r.text()
+            print(f"[auth_user] supabase /auth/v1/user failed {r.status}: {body[:200]}", flush=True)
             return None
         try:
             return await r.json()
@@ -205,10 +247,12 @@ async def exchange_handler(request):
                    "expires_at": iso(expires_at),
                    "accounts": accounts,
                    "accounts_fetched_at": iso(now())}
-            sp_uid = (request.headers.get("X-SP-User-Id") or "").strip()
+            sp_uid = (request.headers.get("X-SP-User-Id") or "").strip() or (row.get("sp_user_id") or "").strip()
             if sp_uid:
                 row["sp_user_id"] = sp_uid
             await sb_request(session, "POST", "sp_sessions", data=[row])
+            if sp_uid and accounts:
+                await provision_accounts(session, sp_uid, row["token_enc"], accounts)
             return web.json_response({
                 "session": session_token,
                 "expires_at": iso(expires_at),
@@ -244,7 +288,7 @@ async def accounts_handler(request):
                          f"sp_sessions?token_hash=eq.{row['token_hash']}",
                          data={"accounts": accounts, "accounts_fetched_at": iso(now())})
         # ── provision website identity → engine plumbing ──
-        sp_uid = (request.headers.get("X-SP-User-Id") or "").strip()
+        sp_uid = (request.headers.get("X-SP-User-Id") or "").strip() or (row.get("sp_user_id") or "").strip()
         if sp_uid and accounts:
             member_tier = "guest"
             prof = await sb_request(session, "GET",
@@ -419,6 +463,16 @@ async def profile_handler(request):
         display_name = p.get("display_name") or email
         links = await sb_request(session, "GET",
             f"sp_deriv_links?user_id=eq.{uid}&select=deriv_loginid,is_primary")
+        if not links:
+            sess_rows = await sb_request(session, "GET",
+                f"sp_sessions?sp_user_id=eq.{uid}&order=expires_at.desc&limit=1")
+            if sess_rows:
+                sr = sess_rows[0]
+                accs = sr.get("accounts") or []
+                if accs and sr.get("token_enc"):
+                    await provision_accounts(session, uid, sr["token_enc"], accs)
+                    links = await sb_request(session, "GET",
+                        f"sp_deriv_links?user_id=eq.{uid}&select=deriv_loginid,is_primary")
         return web.json_response({
             "id": uid, "email": email,
             "display_name": display_name,
@@ -433,10 +487,29 @@ async def private_handler(request):
             return web.json_response({"error": "no_session"}, status=401)
         loginid, sp_uid, tier = await identity_for(session, row)
         if not loginid:
-            return web.json_response({"member": None, "trades": [], "tier": tier})
+            return web.json_response({"member": None, "trades": [], "tier": tier, "loginid": ""})
         members = await sb_request(session, "GET",
             f"sp_members?user_id=eq.{loginid}&select=*&limit=1")
         member = members[0] if members else None
+        if not member and sp_uid and row.get("token_enc"):
+            await provision_accounts(session, sp_uid, row["token_enc"], row.get("accounts") or [])
+            members = await sb_request(session, "GET",
+                f"sp_members?user_id=eq.{loginid}&select=*&limit=1")
+            member = members[0] if members else None
+        try:
+            access_token = fernet.decrypt(row["token_enc"].encode()).decode()
+            accs = await get_deriv_accounts(session, access_token)
+            acc = next((a for a in accs if a.get("account_id") == loginid), None)
+            if acc:
+                if not member:
+                    member = {"user_id": loginid}
+                member["balance"] = float(acc.get("balance") or 0)
+                member["currency"] = acc.get("currency", "USD")
+                member["account_type"] = acc.get("account_type", "demo")
+                await sb_request(session, "PATCH", f"sp_members?user_id=eq.{loginid}",
+                                 data={"balance": member["balance"], "currency": member["currency"]})
+        except Exception as e:
+            print(f"[private] balance fetch failed: {e}", flush=True)
         trades = await sb_request(session, "GET",
             f"member_trades?member_id=eq.{loginid}&order=opened_at.desc&limit=2000&select=*")
         return web.json_response({
