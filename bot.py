@@ -411,14 +411,22 @@ async def exchange_handler(request):
             inlist = ",".join('"' + x + '"' for x in lids)
             existing = await store.rows(
                 f"sp_deriv_links?deriv_loginid=in.({inlist})&select=user_id")
-            others = {x.get("user_id") for x in existing
-                      if x.get("user_id") and x["user_id"] != uid}
-            if others:
+            owners = {x.get("user_id") for x in existing if x.get("user_id")}
+            if owners and uid not in owners:
                 my_email = await store.auth_email(uid)
                 same_human = bool(my_email) and all(
-                    (await store.auth_email(o)) == my_email for o in others)
-                if not same_human:
-                    log("WARN", "link refused: accounts owned elsewhere", uid=uid)
+                    (await store.auth_email(o)) == my_email for o in owners)
+                if same_human:
+                    for o in owners:
+                        await store._req("PATCH", f"sp_deriv_links?user_id=eq.{o}", {"user_id": uid})
+                        await store._req("PATCH", f"sp_members?sp_user_id=eq.{o}", {"sp_user_id": uid})
+                        await store._req("PATCH", f"sp_sessions?sp_user_id=eq.{o}", {"sp_user_id": uid})
+                    cache_drop(uid=uid)
+                    for o in owners:
+                        cache_drop(uid=o)
+                    log("INFO", "identity merged on re-link", uid=uid, merged_from=sorted(owners))
+                else:
+                    log("WARN", "link refused: accounts owned elsewhere", uid=uid, owners=owners)
                     return web.json_response(
                         {"linked": False, "reason": "accounts_linked_elsewhere",
                          "detail": "These Deriv accounts belong to another SyntheticPulse user. Sign in as that user, or use a private window."},
