@@ -296,11 +296,11 @@ async def provision(store, uid, token_enc, accounts):
         if not lid:
             continue
         link = await store.one(
-                f"sp_deriv_links?deriv_loginid=eq.{loginid}&select=user_id")
-            if link and link.get("user_id") and link["user_id"] != sp_uid:
-                log("WARN", "provision skip: owned elsewhere",
-                    loginid=loginid, owner=link["user_id"])
-                continue
+            f"sp_deriv_links?deriv_loginid=eq.{lid}&select=user_id")
+        if link and link.get("user_id") and link["user_id"] != uid:
+            log("WARN", "provision skip: owned elsewhere",
+                loginid=lid, owner=link["user_id"])
+            continue
         prev = await store.member(lid)
         active = bool((prev or {}).get("is_active")) and tier != "guest"
         await store.upsert_member({
