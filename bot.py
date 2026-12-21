@@ -630,6 +630,25 @@ async def internal_refresh_handler(request):
     _bal_cache.clear()
     return web.json_response({"ok": True})
 
+async def link_revoke_handler(request):
+    async with aiohttp.ClientSession() as session:
+        store = Store(session)
+        row = await load_session(store, request)
+        if not row:
+            return web.json_response({"error": "no_session"}, status=401)
+        loginid, uid, tier = await identity_for(store, row)
+        if uid:
+            for l in await store.links(uid):
+                lid = l["deriv_loginid"]
+                await store.set_active(lid, False)
+                asyncio.create_task(push_engine(lid, False))
+                await store._req("DELETE",
+                    f"sp_deriv_links?user_id=eq.{uid}&deriv_loginid=eq.{lid}")
+        await store._req("DELETE", f"sp_sessions?token_hash=eq.{row['token_hash']}")
+        cache_drop(token_hash=row["token_hash"], uid=uid)
+        log("INFO", "link revoked", uid=uid, loginid=loginid)
+        return web.json_response({"ok": True})
+
 
 def make_app():
     app = web.Application(middlewares=[cors])
@@ -646,6 +665,7 @@ def make_app():
     app.router.add_post("/api/trade/risk", trade_risk_handler)
     app.router.add_get("/api/trade/history", trade_history_handler)
     app.router.add_post("/internal/refresh", internal_refresh_handler)
+    app.router.add_post("/api/link/revoke", link_revoke_handler)
     app.router.add_route("OPTIONS", "/{tail:.*}", health_handler)
     return app
 
