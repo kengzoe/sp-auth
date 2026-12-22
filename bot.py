@@ -243,17 +243,20 @@ async def deriv_accounts_full(session, token):
     return True, out, None
 
 
-async def exchange_code(session, code, redirect_uri):
-    async with session.post(DERIV_TOKEN_URL, data={
+async def exchange_code(session, code, verifier, redirect_uri):
+    data = {
         "grant_type": "authorization_code",
         "client_id": DERIV_CLIENT_ID,
         "code": code,
         "redirect_uri": redirect_uri,
-    }, timeout=HTTP) as r:
-        data = await r.json()
+    }
+    if verifier:
+        data["code_verifier"] = verifier
+    async with session.post(DERIV_TOKEN_URL, data=data, timeout=HTTP) as r:
+        resp_data = await r.json()
         if r.status != 200:
-            raise RuntimeError(data.get("error_description") or data.get("error") or "exchange_failed")
-        return data["access_token"], int(data.get("expires_in", 3600))
+            raise RuntimeError(resp_data.get("error_description") or resp_data.get("error") or "exchange_failed")
+        return resp_data["access_token"], int(resp_data.get("expires_in", 3600))
 
 
 # ── SESSION / IDENTITY ────────────────────────────────────────────────
@@ -449,9 +452,12 @@ async def exchange_handler(request):
         body = await request.json()
     except Exception:
         return web.json_response({"error": "bad_request"}, status=400)
+    
     code = (body.get("code") or "").strip()
+    verifier = (body.get("code_verifier") or "").strip()
     redirect_uri = (body.get("redirect_uri") or DEFAULT_REDIRECT).strip()
-    if not code:
+    
+    if not code or not verifier:
         return web.json_response({"error": "missing_code_or_verifier"}, status=400)
 
     session = request.app["http"]
@@ -465,9 +471,11 @@ async def exchange_handler(request):
             uid = user.get("id")
 
     try:
-        token, expires_in = await exchange_code(session, code, redirect_uri)
+        token, expires_in = await exchange_code(session, code, verifier, redirect_uri)
     except Exception as e:
         return web.json_response({"error": "exchange_failed", "detail": str(e)}, status=400)
+    
+    # ... rest of exchange_handler stays identical ...
 
     ok, accounts, err = await deriv_accounts_full(session, token)
     if not ok:
