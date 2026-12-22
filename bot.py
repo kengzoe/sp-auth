@@ -911,6 +911,56 @@ async def link_revoke_handler(request):
     return web.json_response({"ok": True})
 
 
+async def token_link_handler(request):
+    if not fernet:
+        return web.json_response({"error": "server_misconfigured"}, status=500)
+    session = request.app["http"]
+    store = Store(session)
+    
+    jwt = request.headers.get("X-SP-JWT", "").strip() or request.headers.get("Authorization", "")
+    user, status = await supabase_user(session, jwt)
+    if not user:
+        return web.json_response({"error": "unauthorized"}, status=status)
+    uid = user.get("id")
+
+    try:
+        body = await request.json()
+    except Exception:
+        return web.json_response({"error": "bad_request"}, status=400)
+        
+    token = (body.get("token") or "").strip()
+    if not token or len(token) > 64:
+        return web.json_response({"error": "invalid_token"}, status=400)
+
+    # Verify token against Deriv REST API
+    ok, accounts, err = await deriv_accounts_full(session, token)
+    if not ok or not accounts:
+        return web.json_response({"error": "deriv_invalid_token", "detail": err or "No accounts found"}, status=400)
+
+    token_enc = fernet.encrypt(token.encode()).decode()
+    session_token = secrets.token_urlsafe(32)
+    expires_at = now() + timedelta(days=30)
+    
+    row = {
+        "token_hash": sha(session_token),
+        "token_enc": token_enc,
+        "expires_at": iso(expires_at),
+        "accounts": accounts,
+        "accounts_fetched_at": iso(now()),
+        "sp_user_id": uid,
+    }
+    await store.insert("sp_sessions", row)
+    await provision(store, uid, token_enc, accounts)
+    
+    for a in accounts:
+        lid = a.get("account_id")
+        if lid:
+            asyncio.create_task(push_engine(session, lid, reload=True))
+
+    log("INFO", "token linked directly", uid=uid, accounts=len(accounts))
+    return web.json_response({"linked": True, "accounts": accounts})
+
+
 async def session_gc_loop(app):
     store = Store(app["http"])
     while True:
@@ -959,6 +1009,7 @@ def make_app():
     app.router.add_post("/api/orders/mark-paid", mark_paid_order_handler)
     app.router.add_post("/internal/refresh", internal_refresh_handler)
     app.router.add_post("/api/link/revoke", link_revoke_handler)
+    app.router.add_post("/api/token-link", token_link_handler)
     app.router.add_route("OPTIONS", "/{tail:.*}", health_handler)
     return app
 
