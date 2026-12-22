@@ -713,7 +713,7 @@ async def trade_risk_handler(request):
         body = await request.json()
         rp = min(10.0, max(0.1, float(body.get("risk_pct", 1))))
         rm = min(5, max(1, int(body.get("max_positions", 1))))
-        rd = min(25.0, max(1.0, float(body.get("daily_loss_limit", 5))))
+        rd = min(30.0, max(1.0, float(body.get("daily_loss_limit", 5))))
     except (ValueError, TypeError, Exception):
         return web.json_response({"error": "bad_request"}, status=400)
     links = await store.links(uid) if uid else []
