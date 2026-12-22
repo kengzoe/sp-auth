@@ -243,12 +243,11 @@ async def deriv_accounts_full(session, token):
     return True, out, None
 
 
-async def exchange_code(session, code, verifier, redirect_uri):
+async def exchange_code(session, code, redirect_uri):
     async with session.post(DERIV_TOKEN_URL, data={
         "grant_type": "authorization_code",
         "client_id": DERIV_CLIENT_ID,
         "code": code,
-        "code_verifier": verifier,
         "redirect_uri": redirect_uri,
     }, timeout=HTTP) as r:
         data = await r.json()
@@ -451,9 +450,8 @@ async def exchange_handler(request):
     except Exception:
         return web.json_response({"error": "bad_request"}, status=400)
     code = (body.get("code") or "").strip()
-    verifier = (body.get("code_verifier") or "").strip()
     redirect_uri = (body.get("redirect_uri") or DEFAULT_REDIRECT).strip()
-    if not code or not verifier:
+    if not code:
         return web.json_response({"error": "missing_code_or_verifier"}, status=400)
 
     session = request.app["http"]
