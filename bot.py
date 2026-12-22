@@ -465,7 +465,7 @@ async def exchange_handler(request):
             uid = user.get("id")
 
     try:
-        token, expires_in = await exchange_code(session, code, verifier, redirect_uri)
+        token, expires_in = await exchange_code(session, code, redirect_uri)
     except Exception as e:
         return web.json_response({"error": "exchange_failed", "detail": str(e)}, status=400)
 
