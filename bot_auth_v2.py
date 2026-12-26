@@ -1,0 +1,1174 @@
+#!/usr/bin/env python3
+"""
+SyntheticPulse - Auth & MT5 CFD Bridge v6.0 (Engine v8.0 / render_bot_v2.py compatible)
+Updates sp-auth for CFD lot-size trading, dynamic balance tiers, user-controlled manual close,
+and a secure per-member MT5 Expert Advisor bridge (/api/mt5/bridge-key, /api/mt5/poll, /api/mt5/report).
+"""
+import asyncio
+import base64
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import time
+from datetime import datetime, timedelta, timezone
+from urllib.parse import quote as urlq
+
+import aiohttp
+from aiohttp import web
+from cryptography.fernet import Fernet
+
+# ── CONFIG ────────────────────────────────────────────────────────────
+SUPABASE_URL      = os.environ.get("SUPABASE_URL", "").rstrip("/")
+SUPABASE_KEY      = os.environ.get("SUPABASE_SERVICE_KEY", "")
+SUPABASE_ANON_KEY = os.environ.get("SUPABASE_ANON_KEY", "")
+VAULT_KEY         = os.environ.get("VAULT_KEY", "")
+DERIV_CLIENT_ID   = os.environ.get("DERIV_CLIENT_ID", "35g3igfmFoFYpwLXcjbGN")
+ALLOWED_ORIGIN    = os.environ.get("ALLOWED_ORIGIN", "https://syntheticpulse-web.vercel.app").rstrip("/")
+DEFAULT_BOT_URL   = "https://sp-engine.onrender.com"
+_raw_bot_url      = os.environ.get("BOT_URL", "").strip().rstrip("/")
+if _raw_bot_url and not _raw_bot_url.startswith(("http://", "https://")):
+    _raw_bot_url = "https://" + _raw_bot_url
+BOT_URL           = _raw_bot_url or DEFAULT_BOT_URL
+CONTROL_SECRET    = os.environ.get("CONTROL_SECRET", "").strip()
+AFFILIATE_TOKEN   = os.environ.get("DERIV_AFFILIATE", "HVVJVPTMA2MA")
+PORT              = int(os.environ.get("PORT", "10000"))
+
+DERIV_TOKEN_URL   = "https://auth.deriv.com/oauth2/token"
+DERIV_REST        = "https://api.derivws.com/trading/v1/options"
+DEFAULT_REDIRECT  = "https://syntheticpulse-web.vercel.app/callback.html"
+ALLOWED_REDIRECTS = {
+    r.strip() for r in os.environ.get("ALLOWED_REDIRECTS", DEFAULT_REDIRECT).split(",") if r.strip()
+}
+
+# Dynamic balance-tier reference (mirrors bot_engine_v2.py & render_bot_v2.py)
+ACCOUNT_TIERS = [
+    (500.0, None, None, "$500+ (Unlimited)"),
+    (200.0, 35.0, 4,    "$200-$499"),
+    (100.0, 20.0, 3,    "$100-$199"),
+    (50.0,  10.0, 2,    "$50-$99"),
+    (0.0,   5.0,  2,    "<$50"),
+]
+LOCKED_BELOW_100 = ["stpRNG2", "stpRNG3", "stpRNG4", "stpRNG5"]
+
+SESS_TTL, TIER_TTL, BAL_TTL, JWT_TTL = 60, 20, 5, 45
+MAX_JWT_CACHE = 2000
+PLAN_PRICES = {"test": 5, "operator": 20, "institution": 100}
+PLAN_DAYS   = {"test": 7, "operator": 30, "institution": None}
+AIRTEL_MERCHANT_CODE = os.environ.get("AIRTEL_MERCHANT_CODE", "7360718").strip() or "7360718"
+AIRTEL_TXID_RE = re.compile(r"^[A-Za-z0-9._-]{5,64}$")
+ADMIN_EMAILS = {e.strip().lower() for e in os.environ.get("ADMIN_EMAILS", "josephzoe168@gmail.com").split(",") if e.strip()}
+TELEGRAM_BOT_TOKEN     = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+TELEGRAM_ADMIN_CHAT_ID = os.environ.get("TELEGRAM_ADMIN_CHAT_ID", "").strip()
+LOGINID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+TICKET_RE  = re.compile(r"^[0-9]{1,32}$")
+
+if not all([SUPABASE_URL, SUPABASE_KEY]):
+    raise SystemExit("Missing SUPABASE_URL / SUPABASE_SERVICE_KEY")
+
+fernet = Fernet(VAULT_KEY.encode()) if VAULT_KEY else None
+HTTP = aiohttp.ClientTimeout(total=25)
+
+
+def sha(s: str) -> str:
+    return hashlib.sha256(s.encode()).hexdigest()
+
+
+def now():
+    return datetime.now(timezone.utc)
+
+
+def iso(dt) -> str:
+    return dt.isoformat()
+
+
+def parse_iso(s: str):
+    dt = datetime.fromisoformat(str(s).replace("Z", "+00:00"))
+    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt
+
+
+def log(level, msg, **kw):
+    print(json.dumps({"t": iso(now()), "lvl": level, "msg": msg, **kw}), flush=True)
+
+
+def tier_info_for_balance(bal: float) -> dict:
+    for min_bal, max_risk, max_pos, label in ACCOUNT_TIERS:
+        if bal >= min_bal:
+            return {
+                "label": label,
+                "max_risk_usd": max_risk,
+                "max_open_positions": max_pos,
+                "locked_symbols": LOCKED_BELOW_100 if bal < 100.0 else [],
+            }
+    return {"label": "<$50", "max_risk_usd": 5.0, "max_open_positions": 2, "locked_symbols": LOCKED_BELOW_100}
+
+
+def _control_ok(request) -> bool:
+    got = (request.headers.get("X-SP-CONTROL") or "").strip()
+    return bool(CONTROL_SECRET and got and hmac.compare_digest(got, CONTROL_SECRET))
+
+
+def _bot_urls():
+    return [BOT_URL] if DEFAULT_BOT_URL == BOT_URL else [BOT_URL, DEFAULT_BOT_URL]
+
+
+async def _engine_request(session: aiohttp.ClientSession, method: str, path: str, json_body=None, headers=None, timeout_sec: float = 12.0):
+    last_err = "no_response"
+    for base in _bot_urls():
+        try:
+            async with session.request(method, f"{base}{path}", json=json_body, headers=headers, timeout=aiohttp.ClientTimeout(total=timeout_sec)) as r:
+                raw = await r.text()
+                try:
+                    data = json.loads(raw) if raw else {}
+                except Exception:
+                    data = {"raw": raw[:200]}
+                if r.status == 401:
+                    return 401, {"error": "control_secret_mismatch"}, base
+                if r.status >= 500 or (r.status == 404 and base != DEFAULT_BOT_URL):
+                    last_err = f"HTTP {r.status}"
+                    continue
+                return r.status, data if isinstance(data, dict) else {"data": data}, base
+        except Exception as e:
+            last_err = f"{type(e).__name__}: {e}"
+    return 502, {"error": "engine_unreachable", "detail": last_err}, BOT_URL
+
+
+async def send_tg_alert(session: aiohttp.ClientSession, text: str):
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_ADMIN_CHAT_ID:
+        return
+    try:
+        async with session.post(
+            f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage",
+            json={"chat_id": TELEGRAM_ADMIN_CHAT_ID, "text": text[:3800], "disable_web_page_preview": True},
+            timeout=aiohttp.ClientTimeout(total=6),
+        ):
+            pass
+    except Exception:
+        pass
+
+
+def norm_acct_type(raw_type: str, loginid: str) -> str:
+    rt = str(raw_type or "").lower()
+    lid = str(loginid or "").upper()
+    if rt in ("demo", "virtual") or lid.startswith(("DOT", "DEMO", "VRT")):
+        return "demo"
+    if rt == "real" or lid.startswith(("ROT", "CR", "VR")):
+        return "real"
+    return "demo"
+
+
+def _scrub_member(m: dict) -> dict:
+    if not m:
+        return m
+    out = dict(m)
+    out.pop("deriv_token", None)
+    bh = out.pop("mt5_bridge_hash", None)
+    out["mt5_bridge_connected"] = bool(bh)
+    bal = float(out.get("cfd_balance") if out.get("cfd_balance") is not None else (out.get("balance") or 0))
+    out["active_tier"] = tier_info_for_balance(bal)
+    return out
+
+
+# ── STORE ─────────────────────────────────────────────────────────────
+class Store:
+    def __init__(self, session: aiohttp.ClientSession):
+        self.s = session
+
+    def _h(self, extra=None):
+        h = {"apikey": SUPABASE_KEY, "Authorization": f"Bearer {SUPABASE_KEY}", "Content-Type": "application/json"}
+        if extra:
+            h.update(extra)
+        return h
+
+    async def _req(self, method, path, data=None, prefer=None):
+        headers = self._h({"Prefer": prefer} if prefer else None)
+        async with self.s.request(method, f"{SUPABASE_URL}/rest/v1/{path}", json=data, headers=headers, timeout=HTTP) as r:
+            if r.status >= 300:
+                raise RuntimeError(f"db {r.status}: {await r.text()}")
+            if method == "GET" or (prefer and "return=representation" in prefer):
+                return await r.json()
+            return None
+
+    async def rows(self, path):
+        return await self._req("GET", path) or []
+
+    async def one(self, path):
+        res = await self.rows(path)
+        return res[0] if res else None
+
+    async def insert(self, table, row):
+        out = await self._req("POST", table, row, "return=representation")
+        return out[0] if out else None
+
+    async def update(self, table, query, patch):
+        await self._req("PATCH", f"{table}?{query}", patch)
+        return True
+
+    async def upsert(self, table, row, on_conflict):
+        await self._req("POST", f"{table}?on_conflict={on_conflict}", row, "resolution=merge-duplicates,return=representation")
+        return True
+
+    async def rpc(self, fn, args):
+        try:
+            async with self.s.post(f"{SUPABASE_URL}/rest/v1/rpc/{fn}", json=args, headers=self._h(), timeout=HTTP) as r:
+                return r.status in (200, 204)
+        except Exception:
+            return False
+
+    async def safe_profile_select(self, uid):
+        u_q = urlq(str(uid), safe="")
+        try:
+            return await self.one(f"sp_profiles?id=eq.{u_q}&select=id,tier,display_name,tier_expires_at,is_admin&limit=1")
+        except Exception:
+            return await self.one(f"sp_profiles?id=eq.{u_q}&select=id,tier,display_name&limit=1")
+
+    async def safe_update_profile_expiry(self, uid, tier, expires_at_iso=None):
+        u_q = f"id=eq.{urlq(str(uid), safe='')}"
+        try:
+            await self.update("sp_profiles", u_q, {"tier": tier, "tier_expires_at": expires_at_iso})
+        except Exception:
+            await self.update("sp_profiles", u_q, {"tier": tier})
+
+    async def approved_orders(self, uid):
+        return await self.rows(f"sp_orders?user_id=eq.{urlq(str(uid), safe='')}&status=eq.approved&order=approved_at.asc,created_at.asc&limit=30&select=*")
+
+    async def tier_of(self, uid):
+        p = await self.safe_profile_select(uid) if uid else None
+        return (p or {}).get("tier") or "guest"
+
+    async def links(self, uid):
+        return await self.rows(f"sp_deriv_links?user_id=eq.{urlq(uid, safe='')}&select=deriv_loginid,is_primary")
+
+    async def member(self, loginid):
+        return await self.one(f"sp_members?user_id=eq.{urlq(loginid, safe='')}&select=*&limit=1")
+
+    async def member_by_bridge_hash(self, bhash: str):
+        return await self.one(f"sp_members?mt5_bridge_hash=eq.{urlq(bhash, safe='')}&select=*&limit=1")
+
+    async def upsert_member(self, row):
+        return await self.upsert("sp_members", row, "user_id")
+
+    async def upsert_link(self, uid, loginid, primary):
+        return await self.upsert("sp_deriv_links", {"user_id": uid, "deriv_loginid": loginid, "is_primary": primary}, "user_id,deriv_loginid")
+
+    async def set_active(self, loginid, active):
+        return await self.update("sp_members", f"user_id=eq.{urlq(loginid, safe='')}", {"is_active": bool(active)})
+
+    async def set_balance(self, loginid, bal):
+        return await self.update("sp_members", f"user_id=eq.{urlq(loginid, safe='')}", {"balance": round(bal, 2)})
+
+    async def set_primary(self, uid, loginid):
+        u_q, l_q = urlq(uid, safe=""), urlq(loginid, safe="")
+        await self.update("sp_deriv_links", f"user_id=eq.{u_q}", {"is_primary": False})
+        await self.update("sp_deriv_links", f"user_id=eq.{u_q}&deriv_loginid=eq.{l_q}", {"is_primary": True})
+
+    async def trades(self, loginid, limit=500):
+        return await self.rows(f"member_trades?member_id=eq.{urlq(loginid, safe='')}&order=opened_at.desc&limit={limit}&select=*")
+
+    async def trades_paged(self, loginid, since_iso=None, limit=500, offset=0):
+        q = f"member_trades?member_id=eq.{urlq(loginid, safe='')}"
+        if since_iso:
+            s_q = urlq(since_iso, safe="")
+            q += f"&or=(closed_at.gte.{s_q},opened_at.gte.{s_q})"
+        return await self.rows(f"{q}&order=opened_at.desc&limit={int(limit)}&offset={int(offset)}&select=*")
+
+    async def trade_by_id(self, rid):
+        return await self.one(f"member_trades?id=eq.{urlq(str(rid), safe='')}&select=*&limit=1")
+
+    async def user_orders(self, uid, limit=50):
+        return await self.rows(f"sp_orders?user_id=eq.{urlq(str(uid), safe='')}&order=created_at.desc&limit={limit}&select=*")
+
+    async def auth_email(self, uid):
+        try:
+            async with self.s.get(f"{SUPABASE_URL}/auth/v1/users/{urlq(uid, safe='')}", headers=self._h(), timeout=HTTP) as r:
+                return ((await r.json()).get("email") or "").lower() if r.status == 200 else ""
+        except Exception:
+            return ""
+
+
+# ── CACHES & RATE LIMIT ───────────────────────────────────────────────
+_sess_cache, _tier_cache, _bal_cache, _jwt_cache, _RL_BUCKETS = {}, {}, {}, {}, {}
+
+
+def cache_get(d, k, ttl):
+    hit = d.get(k)
+    return hit[0] if (hit and (time.time() - hit[1]) < ttl) else None
+
+
+def cache_put(d, k, v):
+    d[k] = (v, time.time())
+
+
+def _jwt_cache_put(tok_hash: str, user_obj: dict):
+    if len(_jwt_cache) >= MAX_JWT_CACHE:
+        oldest_k = min(_jwt_cache, key=lambda k: _jwt_cache[k][1])
+        _jwt_cache.pop(oldest_k, None)
+    _jwt_cache[tok_hash] = (user_obj, time.time())
+
+
+def cache_drop(token_hash=None, uid=None, jwt_hash=None):
+    if token_hash:
+        _sess_cache.pop(token_hash, None)
+        _bal_cache.pop(token_hash, None)
+    if jwt_hash:
+        _jwt_cache.pop(jwt_hash, None)
+    if uid:
+        _tier_cache.pop(uid, None)
+        for k in [k for k, (u, _) in _jwt_cache.items() if (u or {}).get("id") == uid]:
+            _jwt_cache.pop(k, None)
+
+
+def _request_jwt_hash(request) -> str:
+    raw = request.headers.get("X-SP-JWT", "").strip() or request.headers.get("Authorization", "").strip()
+    if raw.startswith("Bearer "):
+        raw = raw[7:].strip()
+    return sha(raw) if raw else ""
+
+
+def _rate_limit_check(request):
+    if request.method == "OPTIONS" or request.path in ("/", "/health") or request.path.startswith("/internal/"):
+        return None
+    if request.path.startswith("/api/mt5/"):
+        bucket, limit = "mt5", 180
+    elif request.method == "POST" and request.path in ("/auth/exchange", "/api/orders", "/api/token-link", "/api/mt5/bridge-key"):
+        bucket, limit = "strict", 20
+    else:
+        bucket, limit = "api", 120
+    xff = (request.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
+    ip = xff or getattr(request, "remote", None) or "unknown"
+    key = f"{bucket}:{ip}"
+    t = time.time()
+    arr = [ts for ts in _RL_BUCKETS.get(key, []) if ts > t - 60.0]
+    if len(arr) >= limit:
+        _RL_BUCKETS[key] = arr
+        return max(1, int(60 - (t - arr[0]) + 0.99))
+    arr.append(t)
+    _RL_BUCKETS[key] = arr
+    return None
+
+
+@web.middleware
+async def cors(request, handler):
+    if request.method == "OPTIONS":
+        resp = web.Response(status=204)
+    else:
+        ra = _rate_limit_check(request)
+        if ra is not None:
+            resp = web.json_response({"error": "rate_limited", "retry_after": ra}, status=429, headers={"Retry-After": str(ra)})
+        else:
+            try:
+                resp = await handler(request)
+            except web.HTTPException as e:
+                resp = e
+            except Exception as e:
+                log("ERROR", "handler exception", path=request.path, err=str(e))
+                resp = web.json_response({"error": "internal_error"}, status=500)
+    origin = request.headers.get("Origin", "").rstrip("/")
+    allowed = [o.strip().rstrip("/") for o in ALLOWED_ORIGIN.split(",") if o.strip()]
+    if request.path in ("/", "/health") and request.method in ("GET", "OPTIONS"):
+        resp.headers["Access-Control-Allow-Origin"] = "*"
+    elif origin in allowed:
+        resp.headers["Access-Control-Allow-Origin"] = origin
+    else:
+        resp.headers["Access-Control-Allow-Origin"] = allowed[0] if allowed else ""
+    resp.headers["Access-Control-Allow-Headers"] = "Authorization, Content-Type, X-SP-User-Id, X-SP-JWT, X-SP-CONTROL, X-SP-BRIDGE-KEY"
+    resp.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+    resp.headers["Vary"] = "Origin"
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+# ── AUTH HELPERS ──────────────────────────────────────────────────────
+def entitled(tier):
+    return tier in ("test", "operator", "institution")
+
+
+async def supabase_user(session, auth_token):
+    if not auth_token:
+        return None, 401
+    tok = auth_token[7:].strip() if auth_token.startswith("Bearer ") else auth_token.strip()
+    if not tok:
+        return None, 401
+    th = sha(tok)
+    cached = cache_get(_jwt_cache, th, JWT_TTL)
+    if cached is not None:
+        return cached, 200
+    try:
+        async with session.get(f"{SUPABASE_URL}/auth/v1/user", timeout=HTTP, headers={"Authorization": f"Bearer {tok}", "apikey": SUPABASE_ANON_KEY or SUPABASE_KEY}) as r:
+            if r.status != 200:
+                return None, 401
+            user = await r.json()
+            if isinstance(user, dict) and user.get("id"):
+                _jwt_cache_put(th, user)
+            return user, 200
+    except Exception:
+        return None, 502
+
+
+async def load_session(store: Store, request):
+    auth = request.headers.get("Authorization", "")
+    if not auth.startswith("Bearer "):
+        return None
+    th = sha(auth[7:].strip())
+    row = cache_get(_sess_cache, th, SESS_TTL)
+    if row is None:
+        row = await store.one(f"sp_sessions?token_hash=eq.{th}&select=*&limit=1")
+        if not row or parse_iso(row["expires_at"]) <= now():
+            return None
+        cache_put(_sess_cache, th, row)
+    jwt = request.headers.get("X-SP-JWT", "").strip()
+    if jwt:
+        user, _ = await supabase_user(store.s, jwt)
+        if user and row.get("sp_user_id") and user.get("id") != row.get("sp_user_id"):
+            return None
+    return row
+
+
+async def tier_cached(store: Store, uid):
+    if not uid:
+        return "guest"
+    hit = cache_get(_tier_cache, uid, TIER_TTL)
+    if hit:
+        return hit
+    t = await store.tier_of(uid)
+    cache_put(_tier_cache, uid, t)
+    return t
+
+
+async def identity_for(store: Store, row):
+    accounts = row.get("accounts") or []
+    loginid = accounts[0]["account_id"] if accounts else ""
+    uid = row.get("sp_user_id")
+    if not uid and loginid:
+        link = await store.one(f"sp_deriv_links?deriv_loginid=eq.{urlq(loginid, safe='')}&select=user_id&limit=1")
+        uid = (link or {}).get("user_id")
+    return loginid, uid, await tier_cached(store, uid)
+
+
+async def push_engine(session, loginid="", active=None, reload=False):
+    if not CONTROL_SECRET:
+        return
+    payload = {"loginid": loginid}
+    if active is not None:
+        payload["active"] = bool(active)
+    if reload:
+        payload["reload"] = True
+    await _engine_request(session, "POST", "/internal/member", json_body=payload, headers={"X-SP-CONTROL": CONTROL_SECRET}, timeout_sec=10.0)
+
+
+def _calc_stacked_expiry(current_exp_raw, plan: str):
+    days = PLAN_DAYS.get(plan)
+    if not days:
+        return None
+    cur = now()
+    base = cur
+    if current_exp_raw:
+        try:
+            parsed = parse_iso(current_exp_raw)
+            if parsed > cur:
+                base = parsed
+        except Exception:
+            pass
+    return base + timedelta(days=days)
+
+
+async def compute_subscription(store: Store, uid: str, prof: dict = None) -> dict:
+    if not uid:
+        return {"tier": "guest", "expires_at": None, "hours_left": None, "expiring_soon": False, "expired": False, "lifetime": False}
+    prof = prof or (await store.safe_profile_select(uid)) or {}
+    tier = (prof.get("tier") or "guest").lower()
+    if tier == "institution":
+        return {"tier": "institution", "expires_at": None, "hours_left": None, "expiring_soon": False, "expired": False, "lifetime": True}
+    if tier not in ("test", "operator"):
+        return {"tier": "guest", "expires_at": None, "hours_left": None, "expiring_soon": False, "expired": False, "lifetime": False}
+    raw_exp = prof.get("tier_expires_at")
+    if not raw_exp:
+        return {"tier": tier, "expires_at": None, "hours_left": None, "expiring_soon": False, "expired": False, "lifetime": False}
+    exp_dt = parse_iso(raw_exp)
+    secs_left = (exp_dt - now()).total_seconds()
+    if secs_left <= 0:
+        await store.safe_update_profile_expiry(uid, "guest", iso(exp_dt))
+        for l in await store.links(uid):
+            if l.get("deriv_loginid"):
+                await store.set_active(l["deriv_loginid"], False)
+                asyncio.create_task(push_engine(store.s, l["deriv_loginid"], active=False, reload=True))
+        cache_drop(uid=uid)
+        return {"tier": "guest", "expires_at": iso(exp_dt), "hours_left": 0.0, "expiring_soon": False, "expired": True, "lifetime": False}
+    return {"tier": tier, "expires_at": iso(exp_dt), "hours_left": round(secs_left / 3600.0, 1), "expiring_soon": secs_left <= 48 * 3600, "expired": False, "lifetime": False}
+
+
+def _jwt_aal(auth_token: str) -> str:
+    tok = (auth_token or "").strip()
+    if tok.startswith("Bearer "):
+        tok = tok[7:].strip()
+    parts = tok.split(".")
+    if len(parts) < 2:
+        return "aal1"
+    try:
+        seg = parts[1] + ("=" * ((4 - len(parts[1]) % 4) % 4))
+        return str(json.loads(base64.urlsafe_b64decode(seg.encode()).decode()).get("aal") or "aal1").lower()
+    except Exception:
+        return "aal1"
+
+
+def _user_has_verified_mfa(user: dict) -> bool:
+    return any(isinstance(f, dict) and str(f.get("status") or "").lower() == "verified" for f in (user or {}).get("factors") or [])
+
+
+def is_email_confirmed(user: dict) -> bool:
+    return bool((user or {}).get("email_confirmed_at") or (user or {}).get("confirmed_at"))
+
+
+def is_admin_user(user: dict, prof: dict = None) -> bool:
+    if not is_email_confirmed(user):
+        return False
+    email = ((user or {}).get("email") or "").strip().lower()
+    return bool(email and email in ADMIN_EMAILS) if ADMIN_EMAILS else bool((prof or {}).get("is_admin"))
+
+
+# ── DERIV OAUTH & ACCOUNT PROVISIONING ────────────────────────────────
+async def deriv_accounts_full(session, token):
+    try:
+        async with session.get(f"{DERIV_REST}/accounts", headers={"Authorization": f"Bearer {token}"}, timeout=HTTP) as r:
+            if r.status == 401:
+                return False, [], "token_revoked"
+            if r.status != 200:
+                return False, [], f"deriv_http_{r.status}"
+            data = await r.json()
+    except Exception as e:
+        return False, [], f"deriv_transport: {e}"
+    rows = data.get("data") or data.get("accounts") or []
+    return True, [
+        {
+            "account_id": str(a.get("account_id") or ""),
+            "balance": float(a.get("balance") or 0),
+            "currency": a.get("currency", "USD"),
+            "account_type": norm_acct_type(a.get("account_type", "demo"), str(a.get("account_id") or "")),
+            "status": a.get("status", "active"),
+        }
+        for a in rows if a.get("account_id")
+    ], None
+
+
+async def exchange_code(session, code, verifier, redirect_uri):
+    async with session.post(DERIV_TOKEN_URL, data={"grant_type": "authorization_code", "client_id": DERIV_CLIENT_ID, "code": code, "redirect_uri": redirect_uri, "code_verifier": verifier}, timeout=HTTP) as r:
+        d = await r.json()
+        if r.status != 200:
+            raise RuntimeError(d.get("error_description") or d.get("error") or "exchange_failed")
+        return d["access_token"], int(d.get("expires_in", 3600))
+
+
+async def provision(store: Store, uid, token_enc, accounts):
+    if not uid or not accounts:
+        return
+    tier = await tier_cached(store, uid)
+    existing_links = await store.links(uid)
+    cur_prim = next((l["deriv_loginid"] for l in existing_links if l.get("is_primary")), None)
+    prim = cur_prim or accounts[0]["account_id"]
+    for a in accounts:
+        lid = a["account_id"]
+        link = await store.one(f"sp_deriv_links?deriv_loginid=eq.{urlq(lid, safe='')}&select=user_id&limit=1")
+        if link and link.get("user_id") and link["user_id"] != uid:
+            continue
+        prev = await store.member(lid)
+        active = bool((prev or {}).get("is_active")) and tier != "guest"
+        await store.upsert_member({
+            "user_id": lid,
+            "deriv_token": token_enc,
+            "account_type": norm_acct_type(a.get("account_type", "demo"), lid),
+            "balance": a.get("balance", 0),
+            "currency": a.get("currency", "USD"),
+            "sp_user_id": uid,
+            "is_active": active,
+        })
+        await store.upsert_link(uid, lid, lid == prim)
+
+
+async def claim_accounts_for_user(store: Store, uid: str, accounts: list):
+    lids = [a["account_id"] for a in accounts if LOGINID_RE.fullmatch(a.get("account_id") or "")]
+    if uid and lids:
+        inlist = ",".join(f'"{x}"' for x in lids)
+        existing = await store.rows(f"sp_deriv_links?deriv_loginid=in.({inlist})&select=user_id")
+        owners = {x.get("user_id") for x in existing if x.get("user_id")}
+        if owners and uid not in owners:
+            return lids, web.json_response({"linked": False, "reason": "accounts_linked_elsewhere", "detail": "This Deriv login is linked to another SyntheticPulse account."}, status=409)
+    return lids, None
+
+
+# ── HTTP HANDLERS ─────────────────────────────────────────────────────
+async def health_handler(_):
+    return web.json_response({"status": "ok", "service": "sp-auth", "version": "6.0", "engine_compat": "8.0", "instrument": "CFD", "mt5_bridge": True})
+
+
+async def exchange_handler(request):
+    if not fernet:
+        return web.json_response({"error": "server_misconfigured"}, status=500)
+    body = await request.json()
+    code, verifier = (body.get("code") or "").strip(), (body.get("code_verifier") or "").strip()
+    redirect_uri = (body.get("redirect_uri") or DEFAULT_REDIRECT).strip()
+    if redirect_uri not in ALLOWED_REDIRECTS or not code or not verifier:
+        return web.json_response({"error": "bad_request"}, status=400)
+    session, store = request.app["http"], Store(request.app["http"])
+    user, auth_status = await supabase_user(session, request.headers.get("X-SP-JWT", "") or request.headers.get("Authorization", ""))
+    if not user:
+        return web.json_response({"error": "signin_required"}, status=auth_status)
+    uid = user["id"]
+    token, expires_in = await exchange_code(session, code, verifier, redirect_uri)
+    ok, accounts, err = await deriv_accounts_full(session, token)
+    if not ok or not accounts:
+        return web.json_response({"error": "deriv_unreachable", "detail": err, "linked": False}, status=502 if not ok else 200)
+    lids, conflict = await claim_accounts_for_user(store, uid, accounts)
+    if conflict:
+        return conflict
+    sess_tok = secrets.token_urlsafe(32)
+    exp = now() + timedelta(seconds=max(300, expires_in))
+    enc = fernet.encrypt(token.encode()).decode()
+    await store.insert("sp_sessions", {"token_hash": sha(sess_tok), "token_enc": enc, "expires_at": iso(exp), "accounts": accounts, "accounts_fetched_at": iso(now()), "sp_user_id": uid})
+    await provision(store, uid, enc, accounts)
+    for lid in lids:
+        asyncio.create_task(push_engine(session, lid, reload=True))
+    return web.json_response({"linked": True, "session": sess_tok, "expires_at": iso(exp), "accounts": accounts, "user_id": accounts[0]["account_id"], "tier": await tier_cached(store, uid)})
+
+
+async def token_link_handler(request):
+    if not fernet:
+        return web.json_response({"error": "server_misconfigured"}, status=500)
+    session, store = request.app["http"], Store(request.app["http"])
+    user, status = await supabase_user(session, request.headers.get("X-SP-JWT", "") or request.headers.get("Authorization", ""))
+    if not user:
+        return web.json_response({"error": "unauthorized"}, status=status)
+    uid = user["id"]
+    token = ((await request.json()).get("token") or "").strip()
+    if not token or len(token) > 256 or any(c.isspace() for c in token):
+        return web.json_response({"error": "invalid_token"}, status=400)
+    ok, accounts, err = await deriv_accounts_full(session, token)
+    if not ok or not accounts:
+        return web.json_response({"error": "deriv_invalid_token", "detail": err}, status=400)
+    lids, conflict = await claim_accounts_for_user(store, uid, accounts)
+    if conflict:
+        return conflict
+    enc = fernet.encrypt(token.encode()).decode()
+    sess_tok = secrets.token_urlsafe(32)
+    exp = now() + timedelta(days=30)
+    await store.insert("sp_sessions", {"token_hash": sha(sess_tok), "token_enc": enc, "expires_at": iso(exp), "accounts": accounts, "accounts_fetched_at": iso(now()), "sp_user_id": uid})
+    await provision(store, uid, enc, accounts)
+    for lid in lids:
+        asyncio.create_task(push_engine(session, lid, reload=True))
+    return web.json_response({"linked": True, "session": sess_tok, "expires_at": iso(exp), "accounts": accounts, "user_id": accounts[0]["account_id"], "tier": await tier_cached(store, uid)})
+
+
+async def profile_handler(request):
+    session = request.app["http"]
+    user, status = await supabase_user(session, request.headers.get("Authorization", ""))
+    if not user:
+        return web.json_response({"error": "no_session"}, status=status)
+    store = Store(session)
+    uid = user["id"]
+    prof = await store.safe_profile_select(uid) or {}
+    sub = await compute_subscription(store, uid, prof)
+    links = await store.links(uid)
+    return web.json_response({
+        "id": uid, "email": user.get("email") or "", "display_name": prof.get("display_name") or user.get("email") or "",
+        "tier": sub["tier"], "subscription": sub, "is_admin": is_admin_user(user, prof),
+        "email_verified": is_email_confirmed(user), "mfa_enabled": _user_has_verified_mfa(user),
+        "aal": _jwt_aal(request.headers.get("Authorization", "")),
+        "links": links, "linked": bool(links), "deriv_reachable": True,
+    })
+
+
+async def accounts_handler(request):
+    store = Store(request.app["http"])
+    row = await load_session(store, request)
+    if not row:
+        return web.json_response({"error": "no_session"}, status=401)
+    uid = row.get("sp_user_id") or ""
+    links = await store.links(uid) if uid else []
+    accounts = row.get("accounts") or []
+    return web.json_response({"linked": bool(accounts), "deriv_reachable": True, "accounts": accounts, "links": links, "tier": await tier_cached(store, uid), "fetched_at": iso(now())})
+
+
+async def private_handler(request):
+    store = Store(request.app["http"])
+    row = await load_session(store, request)
+    if not row:
+        return web.json_response({"error": "no_session"}, status=401)
+    loginid, uid, tier = await identity_for(store, row)
+    sub = await compute_subscription(store, uid) if uid else {"tier": tier, "expired": False}
+    tier = sub["tier"]
+    links = await store.links(uid) if uid else []
+    prim = next((l["deriv_loginid"] for l in links if l.get("is_primary")), None) or loginid
+    member = _scrub_member(await store.member(prim)) if prim else None
+    try:
+        tlim = min(500, max(0, int(request.query.get("trades_limit", "80"))))
+    except ValueError:
+        tlim = 80
+    trades = (await store.trades(prim, tlim)) if (prim and tlim > 0) else []
+    return web.json_response({
+        "member": member,
+        "trades": trades,
+        "tier": tier,
+        "subscription": sub,
+        "loginid": prim,
+        "deriv_reachable": True,
+        "can_trade": entitled(tier) and not sub.get("expired"),
+        "account_tiers": [{"min": mn, "max_risk_usd": mr, "max_pos": mp, "label": lb} for mn, mr, mp, lb in ACCOUNT_TIERS],
+        "locked_below_100": LOCKED_BELOW_100,
+        "fetched_at": iso(now()),
+    })
+
+
+async def trade_control_handler(request):
+    session, store = request.app["http"], Store(request.app["http"])
+    row = await load_session(store, request)
+    if not row:
+        return web.json_response({"error": "no_session"}, status=401)
+    loginid, uid, tier = await identity_for(store, row)
+    sub = await compute_subscription(store, uid) if uid else {"tier": tier, "expired": False}
+    if sub.get("expired") or not entitled(sub["tier"]):
+        return web.json_response({"error": "not_entitled"}, status=403)
+    action = ((await request.json()).get("action") or "").lower()
+    if action not in ("stop", "halt", "pause", "start", "resume", "restart"):
+        return web.json_response({"error": "unknown_action"}, status=400)
+    active = action in ("start", "resume", "restart")
+    links = await store.links(uid) if uid else []
+    target = next((l["deriv_loginid"] for l in links if l.get("is_primary")), loginid)
+    await store.set_active(target, active)
+    asyncio.create_task(push_engine(session, target, active=active, reload=True))
+    return web.json_response({"running": active, "loginid": target, "member": _scrub_member(await store.member(target)), "tier": sub["tier"]})
+
+
+async def trade_switch_handler(request):
+    session, store = request.app["http"], Store(request.app["http"])
+    row = await load_session(store, request)
+    if not row:
+        return web.json_response({"error": "no_session"}, status=401)
+    _, uid, tier = await identity_for(store, row)
+    if not entitled(tier) or not uid:
+        return web.json_response({"error": "not_entitled"}, status=403)
+    target = ((await request.json()).get("loginid") or "").strip()
+    if not LOGINID_RE.fullmatch(target):
+        return web.json_response({"error": "invalid_loginid"}, status=400)
+    owned = await store.one(f"sp_deriv_links?user_id=eq.{urlq(uid, safe='')}&deriv_loginid=eq.{urlq(target, safe='')}&select=deriv_loginid&limit=1")
+    if not owned:
+        return web.json_response({"error": "not_linked"}, status=403)
+    await store.set_primary(uid, target)
+    for l in await store.links(uid):
+        await store.set_active(l["deriv_loginid"], False)
+        asyncio.create_task(push_engine(session, l["deriv_loginid"], active=False, reload=True))
+    return web.json_response({"ok": True, "primary": target, "running": False})
+
+
+async def trade_risk_handler(request):
+    session, store = request.app["http"], Store(request.app["http"])
+    row = await load_session(store, request)
+    if not row:
+        return web.json_response({"error": "no_session"}, status=401)
+    loginid, uid, tier = await identity_for(store, row)
+    if not entitled(tier):
+        return web.json_response({"error": "not_entitled"}, status=403)
+    body = await request.json()
+    rp = min(10.0, max(0.1, float(body.get("risk_pct", 0.5))))
+    rm = min(12, max(1, int(body.get("max_positions", 2))))
+    rd = min(50.0, max(1.0, float(body.get("daily_loss_limit", 10.0))))
+    tier_mode = "custom" if str(body.get("tier_mode") or "dynamic").lower() == "custom" else "dynamic"
+    links = await store.links(uid) if uid else []
+    target = next((l["deriv_loginid"] for l in links if l.get("is_primary")), loginid)
+    try:
+        await store.update("sp_members", f"user_id=eq.{urlq(target, safe='')}", {"risk_pct": rp, "max_positions": rm, "daily_loss_limit": rd, "tier_mode": tier_mode})
+    except Exception:
+        await store.update("sp_members", f"user_id=eq.{urlq(target, safe='')}", {"risk_pct": rp, "max_positions": rm, "daily_loss_limit": rd})
+    asyncio.create_task(push_engine(session, target, reload=True))
+    return web.json_response({"ok": True, "risk_pct": rp, "max_positions": rm, "daily_loss_limit": rd, "tier_mode": tier_mode})
+
+
+async def trade_close_handler(request):
+    """User can close any of their own open/pending CFD positions at any time."""
+    session, store = request.app["http"], Store(request.app["http"])
+    row = await load_session(store, request)
+    if not row:
+        return web.json_response({"error": "no_session"}, status=401)
+    loginid, uid, tier = await identity_for(store, row)
+    if not entitled(tier):
+        return web.json_response({"error": "not_entitled"}, status=403)
+    trade_id = (await request.json()).get("trade_id")
+    if not trade_id:
+        return web.json_response({"error": "missing_trade_id"}, status=400)
+    trade = await store.trade_by_id(trade_id)
+    if not trade or trade.get("status") not in ("open", "pending_open", "closing"):
+        return web.json_response({"error": "trade_not_open"}, status=404)
+    links = await store.links(uid) if uid else []
+    my_ids = {l["deriv_loginid"] for l in links}
+    if loginid:
+        my_ids.add(loginid)
+    if trade.get("member_id") not in my_ids:
+        return web.json_response({"error": "unauthorized"}, status=403)
+    if not CONTROL_SECRET:
+        return web.json_response({"error": "server_misconfigured"}, status=500)
+    st, res, _ = await _engine_request(
+        session, "POST", "/internal/close",
+        json_body={"trade_id": trade["id"], "loginid": trade["member_id"]},
+        headers={"X-SP-CONTROL": CONTROL_SECRET},
+        timeout_sec=18.0,
+    )
+    if st != 200:
+        return web.json_response(res, status=st)
+    return web.json_response(res)
+
+
+# ── MT5 CFD BRIDGE ENDPOINTS ──────────────────────────────────────────
+async def mt5_bridge_key_handler(request):
+    """Authenticated user generates/rotates a personal MT5 EA bridge key (stored hashed as SHA-256)."""
+    session, store = request.app["http"], Store(request.app["http"])
+    row = await load_session(store, request)
+    if not row:
+        return web.json_response({"error": "no_session"}, status=401)
+    loginid, uid, tier = await identity_for(store, row)
+    if not entitled(tier):
+        return web.json_response({"error": "not_entitled"}, status=403)
+    links = await store.links(uid) if uid else []
+    target = next((l["deriv_loginid"] for l in links if l.get("is_primary")), loginid)
+    body = {}
+    try:
+        body = await request.json()
+    except Exception:
+        pass
+    mt5_login = str(body.get("mt5_login") or "").strip()[:32]
+    plain_key = "sp_mt5_" + secrets.token_urlsafe(24)
+    await store.update("sp_members", f"user_id=eq.{urlq(target, safe='')}", {
+        "mt5_bridge_hash": sha(plain_key),
+        **({"mt5_login": mt5_login} if mt5_login else {}),
+    })
+    asyncio.create_task(push_engine(session, target, reload=True))
+    return web.json_response({
+        "ok": True,
+        "loginid": target,
+        "bridge_key": plain_key,  # shown ONCE; only SHA-256 hash is stored
+        "poll_url": f"{os.environ.get('PUBLIC_AUTH_URL', 'https://sp-auth-j9d7.onrender.com')}/api/mt5/poll",
+        "report_url": f"{os.environ.get('PUBLIC_AUTH_URL', 'https://sp-auth-j9d7.onrender.com')}/api/mt5/report",
+    })
+
+
+async def _auth_mt5_member(store: Store, request):
+    key = (request.headers.get("X-SP-BRIDGE-KEY") or "").strip()
+    if not key.startswith("sp_mt5_") or len(key) < 20:
+        return None
+    return await store.member_by_bridge_hash(sha(key))
+
+
+async def mt5_poll_handler(request):
+    """MT5 EA polls for pending CFD opens and user-requested closes."""
+    store = Store(request.app["http"])
+    m = await _auth_mt5_member(store, request)
+    if not m:
+        return web.json_response({"error": "invalid_bridge_key"}, status=401)
+    lid = m["user_id"]
+    rows = await store.rows(
+        f"member_trades?member_id=eq.{urlq(lid, safe='')}&status=in.(pending_open,closing)&order=opened_at.asc&limit=20&select=id,symbol,direction,lots,entry_price,sl_price,tp_price,contract_id,status,grade,tier_label"
+    )
+    return web.json_response({
+        "ok": True,
+        "member_id": lid,
+        "is_active": bool(m.get("is_active")),
+        "orders": rows,
+        "server_time": iso(now()),
+    })
+
+
+async def mt5_report_handler(request):
+    """MT5 EA reports live balance, executed ticket fills, floating PnL, and closed deals."""
+    session, store = request.app["http"], Store(request.app["http"])
+    m = await _auth_mt5_member(store, request)
+    if not m:
+        return web.json_response({"error": "invalid_bridge_key"}, status=401)
+    lid = m["user_id"]
+    body = await request.json()
+
+    if body.get("balance") is not None:
+        bal = max(0.0, float(body["balance"]))
+        patch = {"balance": round(bal, 2), "cfd_balance": round(bal, 2)}
+        if body.get("mt5_login"):
+            patch["mt5_login"] = str(body["mt5_login"])[:32]
+        await store.update("sp_members", f"user_id=eq.{urlq(lid, safe='')}", patch)
+        asyncio.create_task(push_engine(session, lid, reload=True))
+
+    event = str(body.get("event") or "heartbeat").lower()
+    trade_id = body.get("trade_id")
+    if event != "heartbeat" and trade_id is not None:
+        t = await store.trade_by_id(trade_id)
+        if not t or t.get("member_id") != lid:
+            return web.json_response({"error": "trade_not_found"}, status=404)
+        if event == "opened":
+            ticket = str(body.get("ticket") or "").strip()
+            if not TICKET_RE.fullmatch(ticket):
+                return web.json_response({"error": "invalid_ticket"}, status=400)
+            await store.update("member_trades", f"id=eq.{urlq(str(trade_id), safe='')}", {
+                "status": "open",
+                "contract_id": ticket,
+                "mt5_ticket": ticket,
+                "entry_price": float(body.get("entry_price") or t.get("entry_price") or 0),
+                "lots": float(body.get("lots") or t.get("lots") or 0),
+            })
+        elif event == "floating":
+            await store.update("member_trades", f"id=eq.{urlq(str(trade_id), safe='')}", {
+                "floating_pnl": round(float(body.get("floating_pnl") or 0), 2),
+            })
+        elif event == "closed":
+            pnl = round(float(body.get("pnl") or 0), 4)
+            await store.update("member_trades", f"id=eq.{urlq(str(trade_id), safe='')}", {
+                "status": "closed",
+                "exit_price": float(body.get("exit_price") or 0),
+                "pnl": pnl,
+                "floating_pnl": 0.0,
+                "exit_reason": str(body.get("reason") or "CLOSED")[:24],
+                "closed_at": iso(now()),
+            })
+            await store.rpc("sp_bump_daily_pnl", {"p_user": lid, "p_delta": pnl})
+        elif event == "failed":
+            await store.update("member_trades", f"id=eq.{urlq(str(trade_id), safe='')}", {
+                "status": "failed",
+                "error": str(body.get("error") or "mt5_rejected")[:240],
+            })
+    return web.json_response({"ok": True})
+
+
+# ── HISTORY / ORDERS / ADMIN / LOGOUT ─────────────────────────────────
+def _since_iso_for_range(rng: str):
+    r = (rng or "all").strip().lower()
+    t = now()
+    if r in ("today", "1d"):
+        return iso(t.replace(hour=0, minute=0, second=0, microsecond=0))
+    if r in ("week", "7d"):
+        return iso(t - timedelta(days=7))
+    if r in ("month", "30d"):
+        return iso(t - timedelta(days=30))
+    if r in ("quarter", "90d"):
+        return iso(t - timedelta(days=90))
+    return None
+
+
+async def trade_history_handler(request):
+    store = Store(request.app["http"])
+    row = await load_session(store, request)
+    if not row:
+        return web.json_response({"error": "no_session"}, status=401)
+    loginid, uid, _ = await identity_for(store, row)
+    if uid:
+        links = await store.links(uid)
+        loginid = next((l["deriv_loginid"] for l in links if l.get("is_primary")), None) or loginid
+    paged = request.query.get("paged", "") in ("1", "true", "yes")
+    if not loginid:
+        return web.json_response({"trades": [], "has_more": False, "offset": 0, "limit": 0, "loginid": ""} if paged else [])
+    limit = min(500, max(1, int(request.query.get("limit", "500"))))
+    offset = max(0, int(request.query.get("offset", "0")))
+    rows = await store.trades_paged(loginid, since_iso=_since_iso_for_range(request.query.get("range", "all")), limit=limit + 1, offset=offset)
+    has_more = len(rows) > limit
+    rows = rows[:limit]
+    return web.json_response({"trades": rows, "has_more": has_more, "offset": offset, "limit": limit, "loginid": loginid} if paged else rows)
+
+
+async def create_order_handler(request):
+    session, store = request.app["http"], Store(request.app["http"])
+    body = await request.json()
+    plan = (body.get("plan") or "").strip().lower()
+    method = (body.get("method") or "crypto").strip().lower()
+    contact = (body.get("contact") or "").strip()
+    txid = (body.get("txid") or "").strip()
+    if plan not in PLAN_PRICES or method not in ("crypto", "airtel") or not contact or not txid:
+        return web.json_response({"error": "invalid_order_fields"}, status=400)
+    if method == "airtel" and not AIRTEL_TXID_RE.fullmatch(txid):
+        return web.json_response({"error": "invalid_txid"}, status=400)
+    user, _ = await supabase_user(session, request.headers.get("X-SP-JWT", "") or request.headers.get("Authorization", ""))
+    if not user:
+        return web.json_response({"error": "signin_required"}, status=401)
+    uid = user["id"]
+    if await store.one(f"sp_orders?txid=eq.{urlq(txid, safe='')}&status=in.(pending,approved)&select=id&limit=1"):
+        return web.json_response({"error": "duplicate_txid"}, status=409)
+    price = PLAN_PRICES[plan]
+    code = f"SP-{secrets.token_hex(3).upper()}"
+    network = f"AIRTEL:{AIRTEL_MERCHANT_CODE}" if method == "airtel" else "TRC20"
+    await store.insert("sp_orders", {"user_id": uid, "code": code, "plan": plan, "price": price, "amount_usdt": price if method == "crypto" else 0, "method": method, "network": network, "txid": txid, "contact": contact[:120], "status": "pending"})
+    asyncio.create_task(send_tg_alert(session, f"New {method.upper()} Order {code} ({plan} ${price}) TXID: {txid}"))
+    return web.json_response({"ok": True, "code": code, "plan": plan, "price": price, "method": method, "network": network, "status": "pending"})
+
+
+async def list_orders_handler(request):
+    session, store = request.app["http"], Store(request.app["http"])
+    user, status = await supabase_user(session, request.headers.get("X-SP-JWT", "") or request.headers.get("Authorization", ""))
+    if not user:
+        return web.json_response({"error": "unauthorized"}, status=status)
+    return web.json_response(await store.user_orders(user["id"]))
+
+
+async def _require_admin(request):
+    session, store = request.app["http"], Store(request.app["http"])
+    jwt = request.headers.get("X-SP-JWT", "") or request.headers.get("Authorization", "")
+    user, status = await supabase_user(session, jwt)
+    if not user:
+        return None, None, web.json_response({"error": "unauthorized"}, status=status)
+    prof = await store.safe_profile_select(user["id"]) or {}
+    if not is_admin_user(user, prof):
+        return None, None, web.json_response({"error": "forbidden"}, status=403)
+    if _user_has_verified_mfa(user) and _jwt_aal(jwt) != "aal2":
+        return None, None, web.json_response({"error": "mfa_required"}, status=403)
+    return store, user, None
+
+
+async def admin_overview_handler(request):
+    store, _, err = await _require_admin(request)
+    if err:
+        return err
+    async def _get_members():
+        try:
+            return await store.rows("sp_members?order=user_id.asc&limit=500&select=user_id,sp_user_id,account_type,balance,cfd_balance,currency,is_active,risk_pct,max_positions,daily_loss_limit,daily_pnl,tier_mode,mt5_login,mt5_bridge_hash")
+        except Exception:
+            return await store.rows("sp_members?order=user_id.asc&limit=500&select=user_id,sp_user_id,account_type,balance,currency,is_active,risk_pct,max_positions,daily_loss_limit,daily_pnl")
+    orders, raw_members = await asyncio.gather(
+        store.rows("sp_orders?order=created_at.desc&limit=200&select=*"),
+        _get_members(),
+    )
+    st, eng, _ = await _engine_request(request.app["http"], "GET", "/health", timeout_sec=8.0)
+    active_cnt = sum(1 for m in raw_members if m.get("is_active"))
+    return web.json_response({
+        "engine": eng if st == 200 else {"running": None},
+        "kpis": {
+            "pending_orders": sum(1 for o in orders if o.get("status") == "pending"),
+            "approved_revenue_usdt": round(sum(float(o.get("price") or 0) for o in orders if o.get("status") == "approved"), 2),
+            "members_total": len(raw_members),
+            "members_active": active_cnt,
+            "active_seats": active_cnt,
+        },
+        "orders": orders,
+        "members": [_scrub_member(m) for m in raw_members],
+    })
+
+
+async def admin_approve_order_handler(request):
+    store, _, err = await _require_admin(request)
+    if err:
+        return err
+    oid = (await request.json()).get("order_id")
+    order = await store.one(f"sp_orders?id=eq.{urlq(str(oid), safe='')}&select=*&limit=1")
+    if not order:
+        return web.json_response({"error": "order_not_found"}, status=404)
+    uid, plan = str(order.get("user_id") or ""), (order.get("plan") or "test").lower()
+    tier = plan if plan in PLAN_PRICES else "test"
+    prof = await store.safe_profile_select(uid) or {}
+    exp_dt = _calc_stacked_expiry(prof.get("tier_expires_at"), plan)
+    exp_iso = iso(exp_dt) if exp_dt else None
+    await store.update("sp_orders", f"id=eq.{urlq(str(oid), safe='')}", {"status": "approved", "approved_at": iso(now())})
+    if uid:
+        await store.safe_update_profile_expiry(uid, tier, exp_iso)
+        cache_drop(uid=uid)
+    return web.json_response({"ok": True, "tier": tier, "expires_at": exp_iso})
+
+
+async def admin_reject_order_handler(request):
+    store, _, err = await _require_admin(request)
+    if err:
+        return err
+    oid = (await request.json()).get("order_id")
+    await store.update("sp_orders", f"id=eq.{urlq(str(oid), safe='')}", {"status": "rejected"})
+    return web.json_response({"ok": True})
+
+
+async def admin_engine_handler(request):
+    _, _, err = await _require_admin(request)
+    if err:
+        return err
+    action = ((await request.json()).get("action") or "").lower()
+    st, res, _ = await _engine_request(request.app["http"], "POST", "/control", json_body={"action": action}, headers={"X-SP-CONTROL": CONTROL_SECRET}, timeout_sec=15.0)
+    return web.json_response(res, status=st)
+
+
+async def admin_member_handler(request):
+    store, _, err = await _require_admin(request)
+    if err:
+        return err
+    body = await request.json()
+    lid = (body.get("loginid") or "").strip()
+    active = bool(body.get("active"))
+    await store.set_active(lid, active)
+    asyncio.create_task(push_engine(request.app["http"], lid, active=active, reload=True))
+    return web.json_response({"ok": True, "loginid": lid, "active": active})
+
+
+async def internal_refresh_handler(request):
+    if not _control_ok(request):
+        return web.json_response({"error": "unauthorized"}, status=401)
+    _bal_cache.clear()
+    _tier_cache.clear()
+    return web.json_response({"ok": True})
+
+
+async def logout_handler(request):
+    store = Store(request.app["http"])
+    row = await load_session(store, request)
+    if not row:
+        return web.json_response({"error": "no_session"}, status=401)
+    await store._req("DELETE", f"sp_sessions?token_hash=eq.{row['token_hash']}")
+    cache_drop(token_hash=row["token_hash"], jwt_hash=_request_jwt_hash(request))
+    return web.json_response({"ok": True})
+
+
+async def link_revoke_handler(request):
+    store = Store(request.app["http"])
+    row = await load_session(store, request)
+    if row:
+        uid = row.get("sp_user_id")
+        if uid:
+            for l in await store.links(uid):
+                lid = l["deriv_loginid"]
+                await store.set_active(lid, False)
+                await store.update("sp_members", f"user_id=eq.{urlq(lid, safe='')}", {"deriv_token": "", "mt5_bridge_hash": ""})
+                await store._req("DELETE", f"sp_deriv_links?user_id=eq.{urlq(uid, safe='')}&deriv_loginid=eq.{urlq(lid, safe='')}")
+        await store._req("DELETE", f"sp_sessions?token_hash=eq.{row['token_hash']}")
+        cache_drop(token_hash=row["token_hash"], uid=uid)
+    return web.json_response({"ok": True})
+
+
+async def on_startup(app):
+    app["http"] = aiohttp.ClientSession(connector=aiohttp.TCPConnector(limit=120, limit_per_host=40))
+
+
+async def on_cleanup(app):
+    await app["http"].close()
+
+
+def make_app():
+    app = web.Application(middlewares=[cors])
+    app.on_startup.append(on_startup)
+    app.on_cleanup.append(on_cleanup)
+    app.router.add_get("/", health_handler)
+    app.router.add_get("/health", health_handler)
+    app.router.add_post("/auth/exchange", exchange_handler)
+    app.router.add_post("/auth/logout", logout_handler)
+    app.router.add_get("/api/accounts", accounts_handler)
+    app.router.add_get("/api/profile", profile_handler)
+    app.router.add_get("/api/private", private_handler)
+    app.router.add_post("/api/trade/control", trade_control_handler)
+    app.router.add_post("/api/trade/switch", trade_switch_handler)
+    app.router.add_post("/api/trade/risk", trade_risk_handler)
+    app.router.add_post("/api/trade/close", trade_close_handler)
+    app.router.add_get("/api/trade/history", trade_history_handler)
+    app.router.add_post("/api/mt5/bridge-key", mt5_bridge_key_handler)
+    app.router.add_post("/api/mt5/poll", mt5_poll_handler)
+    app.router.add_post("/api/mt5/report", mt5_report_handler)
+    app.router.add_post("/api/orders", create_order_handler)
+    app.router.add_get("/api/orders", list_orders_handler)
+    app.router.add_post("/internal/refresh", internal_refresh_handler)
+    app.router.add_post("/api/link/revoke", link_revoke_handler)
+    app.router.add_post("/api/token-link", token_link_handler)
+    app.router.add_get("/api/admin/overview", admin_overview_handler)
+    app.router.add_post("/api/admin/orders/approve", admin_approve_order_handler)
+    app.router.add_post("/api/admin/orders/reject", admin_reject_order_handler)
+    app.router.add_post("/api/admin/engine", admin_engine_handler)
+    app.router.add_post("/api/admin/member", admin_member_handler)
+    app.router.add_route("OPTIONS", "/{tail:.*}", health_handler)
+    return app
+
+
+if __name__ == "__main__":
+    log("BOOT", "sp-auth v6.0 CFD", engine_compat="8.0", port=PORT)
+    web.run_app(make_app(), host="0.0.0.0", port=PORT, print=None)
