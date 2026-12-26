@@ -1,9 +1,4 @@
 #!/usr/bin/env python3
-"""
-SyntheticPulse - Auth & MT5 CFD Bridge v6.0 (Engine v8.0 / render_bot_v2.py compatible)
-Updates sp-auth for CFD lot-size trading, dynamic balance tiers, user-controlled manual close,
-and a secure per-member MT5 Expert Advisor bridge (/api/mt5/bridge-key, /api/mt5/poll, /api/mt5/report).
-"""
 import asyncio
 import base64
 import hashlib
