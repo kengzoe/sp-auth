@@ -1,0 +1,24 @@
+[Unit]
+Description=Synthetic Pulse auth and billing
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=/etc/syntheticpulse/sp-auth.env
+
+[Service]
+Type=simple
+DynamicUser=yes
+WorkingDirectory=/srv/syntheticpulse/current/sp-auth
+Environment=PYTHONUNBUFFERED=1
+Environment=ALLOWED_ORIGIN=https://syntheticpulse.pro,http://127.0.0.1:8080
+Environment=ALLOWED_REDIRECTS=https://syntheticpulse.pro/callback.html
+Environment=PUBLIC_AUTH_URL=https://syntheticpulse.pro/sp-auth
+Environment=PESAPAL_RETURN_URL=https://syntheticpulse.pro/index.html
+EnvironmentFile=/etc/syntheticpulse/sp-auth.env
+ExecStart=/usr/bin/env BIND_HOST=127.0.0.1 PORT=18080 BOT_URL=http://127.0.0.1:18081 BOT_FALLBACK_URL= /srv/syntheticpulse/current/sp-auth/.venv/bin/python bot.py
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

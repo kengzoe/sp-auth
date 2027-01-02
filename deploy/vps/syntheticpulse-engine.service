@@ -1,0 +1,20 @@
+[Unit]
+Description=Synthetic Pulse market and trading engine
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+WorkingDirectory=/srv/syntheticpulse/current/sp-engine
+Environment=PYTHONUNBUFFERED=1
+Environment=ENGINE_PREVIEW=true
+EnvironmentFile=-/etc/syntheticpulse/sp-engine.env
+ExecStart=/usr/bin/env BIND_HOST=127.0.0.1 PORT=18081 AUTH_BASE=http://127.0.0.1:18080 /srv/syntheticpulse/current/sp-engine/.venv/bin/python bot.py
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
